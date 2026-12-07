@@ -61,6 +61,10 @@ import {
 } from 'lucide-react';
 import { MediaPickerModal, type MediaInsertPayload } from '~/components/MediaPickerModal';
 import { FindAndReplaceBar } from './editor/FindAndReplaceBar';
+import {
+  sanitizeBlockNotePastedHTML,
+  parseClipboardTextForEmptyListItem,
+} from './editor/pasteSanitizer';
 import type { SessionData } from '#/lib/types';
 
 interface BlockEditorInnerProps {
@@ -109,6 +113,7 @@ export async function copyBlocksToClipboard(blocks: any[], editor: any): Promise
 
   const encodedBlocks = encodeURIComponent(JSON.stringify(clonedBlocks));
   const wrappedHtml = `<div data-notling-blocks="${encodedBlocks}">${html || plainText}</div>`;
+  (window as any).__notlingCopiedBlocksPlainText = plainText || markdown || '';
 
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof ClipboardItem !== 'undefined') {
@@ -132,15 +137,18 @@ export async function copyBlocksToClipboard(blocks: any[], editor: any): Promise
   }
 }
 
-export async function getBlocksFromClipboard(
-  e?: React.ClipboardEvent | ClipboardEvent,
-  _editor?: any
-): Promise<any[] | null> {
+function getBlocksFromClipboardEventSync(
+  e?: React.ClipboardEvent | ClipboardEvent
+): any[] | null {
   // 1. Check event clipboardData HTML for data-notling-blocks
   let html = '';
+  let plainText = '';
+  let hasBlockNoteHtml = false;
   if (e && e.clipboardData) {
     try {
       html = e.clipboardData.getData('text/html') || '';
+      plainText = e.clipboardData.getData('text/plain') || '';
+      hasBlockNoteHtml = e.clipboardData.types.includes('blocknote/html');
     } catch {
       // fallback
     }
@@ -165,10 +173,28 @@ export async function getBlocksFromClipboard(
     }
   }
 
-  // 2. In-memory cache fallback
+  // 2. In-memory cache fallback (only when clipboard event does not carry different content)
   const memoryBlocks = (window as any).__notlingCopiedBlocks;
   if (Array.isArray(memoryBlocks) && memoryBlocks.length > 0) {
-    return cloneBlocksWithoutIds(memoryBlocks);
+    if (!e) {
+      return cloneBlocksWithoutIds(memoryBlocks);
+    }
+    const savedPlain = (window as any).__notlingCopiedBlocksPlainText || '';
+    if (!hasBlockNoteHtml && !html && (!plainText || plainText === savedPlain)) {
+      return cloneBlocksWithoutIds(memoryBlocks);
+    }
+  }
+
+  return null;
+}
+
+export async function getBlocksFromClipboard(
+  e?: React.ClipboardEvent | ClipboardEvent,
+  _editor?: any
+): Promise<any[] | null> {
+  const syncBlocks = getBlocksFromClipboardEventSync(e);
+  if (syncBlocks && syncBlocks.length > 0) {
+    return syncBlocks;
   }
 
   // 3. Fallback when e is not passed: read from navigator.clipboard
@@ -1240,6 +1266,12 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
   const editorOptions = useMemo(() => {
     const opts: any = {
       initialContent: initialContent && initialContent.length > 0 ? initialContent : undefined,
+      _tiptapOptions: {
+        editorProps: {
+          transformPastedHTML: sanitizeBlockNotePastedHTML,
+          clipboardTextParser: parseClipboardTextForEmptyListItem,
+        },
+      },
     };
     if (collab) {
       opts.collaboration = {
@@ -3198,13 +3230,13 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
   useEffect(() => {
     if (!editor || readOnly) return;
 
-    const handlePasteCapture = async (e: ClipboardEvent) => {
+    const handlePasteCapture = (e: ClipboardEvent) => {
       // 1. If multi-block selection is active, replace selected blocks
       if (selectedBlockIdsRef.current.length > 0) {
         e.preventDefault();
         e.stopPropagation();
 
-        const blocksToInsert = await getBlocksFromClipboard(e, editor);
+        const blocksToInsert = getBlocksFromClipboardEventSync(e);
         if (blocksToInsert && blocksToInsert.length > 0) {
           try {
             editor.replaceBlocks(selectedBlockIdsRef.current as any, blocksToInsert);
@@ -3220,33 +3252,35 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
 
         const text = e.clipboardData?.getData('text/plain') || '';
         if (text) {
-          try {
-            let parsed: any[] | null = null;
+          (async () => {
             try {
-              parsed = await editor.tryParseMarkdownToBlocks(text);
-            } catch {}
-            if (parsed && parsed.length > 0) {
-              editor.replaceBlocks(selectedBlockIdsRef.current as any, parsed);
-            } else {
-              const lines = text.split(/\r?\n/).filter(Boolean);
-              const newBlocks = lines.length > 0
-                ? lines.map((line) => ({ type: 'paragraph', content: [{ type: 'text', text: line, styles: {} }] }))
-                : [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }];
-              editor.replaceBlocks(selectedBlockIdsRef.current as any, newBlocks as any);
+              let parsed: any[] | null = null;
+              try {
+                parsed = await editor.tryParseMarkdownToBlocks(text);
+              } catch {}
+              if (parsed && parsed.length > 0) {
+                editor.replaceBlocks(selectedBlockIdsRef.current as any, parsed);
+              } else {
+                const lines = text.split(/\r?\n/).filter(Boolean);
+                const newBlocks = lines.length > 0
+                  ? lines.map((line) => ({ type: 'paragraph', content: [{ type: 'text', text: line, styles: {} }] }))
+                  : [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }];
+                editor.replaceBlocks(selectedBlockIdsRef.current as any, newBlocks as any);
+              }
+              setSelectedBlockIds([]);
+              clearMarqueeSelection();
+              hasUserEditedRef.current = true;
+              handleContentChange();
+            } catch (err) {
+              console.error('Failed to paste text into selected blocks:', err);
             }
-            setSelectedBlockIds([]);
-            clearMarqueeSelection();
-            hasUserEditedRef.current = true;
-            handleContentChange();
-          } catch (err) {
-            console.error('Failed to paste text into selected blocks:', err);
-          }
+          })();
         }
         return;
       }
 
-      // 2. If block-level data was copied, paste cleanly into current block
-      const blocksToInsert = await getBlocksFromClipboard(e, editor);
+      // 2. If block-level data was copied, intercept synchronously before BlockNote's paste handler
+      const blocksToInsert = getBlocksFromClipboardEventSync(e);
       if (blocksToInsert && blocksToInsert.length > 0) {
         e.preventDefault();
         e.stopPropagation();
@@ -3254,9 +3288,26 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
           const cursor = editor.getTextCursorPosition();
           const currentBlock = cursor?.block;
           if (currentBlock) {
-            const isCurrentEmpty = isBlocksArrayEmpty([currentBlock]);
-            if (isCurrentEmpty) {
+            const isCurrentEmptyParagraph = isBlocksArrayEmpty([currentBlock]);
+            const isCurrentEmptyChecklist =
+              currentBlock.type === 'checkListItem' &&
+              (!currentBlock.content || (Array.isArray(currentBlock.content) && currentBlock.content.length === 0)) &&
+              (!currentBlock.children || (Array.isArray(currentBlock.children) && currentBlock.children.length === 0));
+
+            if (isCurrentEmptyParagraph) {
               editor.replaceBlocks([currentBlock.id], blocksToInsert);
+            } else if (isCurrentEmptyChecklist) {
+              if (
+                blocksToInsert.length === 1 &&
+                blocksToInsert[0].type === 'paragraph' &&
+                (!blocksToInsert[0].children || blocksToInsert[0].children.length === 0)
+              ) {
+                editor.updateBlock(currentBlock, { content: blocksToInsert[0].content });
+              } else if (blocksToInsert[0].type === 'checkListItem') {
+                editor.replaceBlocks([currentBlock.id], blocksToInsert);
+              } else {
+                editor.insertBlocks(blocksToInsert, currentBlock.id, 'after');
+              }
             } else {
               editor.insertBlocks(blocksToInsert, currentBlock.id, 'after');
             }
@@ -3280,6 +3331,7 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
         return;
       }
       (window as any).__notlingCopiedBlocks = null;
+      (window as any).__notlingCopiedBlocksPlainText = null;
     };
 
     const container = editorContainerRef.current;
