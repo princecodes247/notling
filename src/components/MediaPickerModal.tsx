@@ -436,8 +436,8 @@ export const MediaPickerModal: React.FC<MediaPickerModalProps> = ({
   const modalStyle: React.CSSProperties = position
     ? {
       position: 'fixed',
-      top: `${Math.min(position.top, window.innerHeight - 420)}px`,
-      left: `${Math.min(position.left, window.innerWidth - 490)}px`,
+      top: `${Math.max(16, Math.min(position.top, window.innerHeight - 420))}px`,
+      left: `${Math.max(16, Math.min(position.left, window.innerWidth - 490))}px`,
     }
     : {
       position: 'fixed',

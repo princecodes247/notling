@@ -7,10 +7,16 @@ import {
   DragHandleMenu,
   SuggestionMenuController,
   FormattingToolbarController,
+  FormattingToolbar,
+  getFormattingToolbarItems,
   LinkToolbarController,
   getDefaultReactSlashMenuItems,
+  useComponentsContext,
+  useBlockNoteEditor,
+  useSelectedBlocks,
+  useDictionary,
 } from '@blocknote/react';
-import { filterSuggestionItems } from '@blocknote/core';
+import { filterSuggestionItems, checkBlockIsFileBlock } from '@blocknote/core';
 import { BlockNoteView } from '@blocknote/mantine';
 import '@blocknote/mantine/style.css';
 import type { Page } from '~/db/schema';
@@ -1144,6 +1150,52 @@ function updateDropIndicator(
   indicator.style.width = `${width}px`;
 }
 
+interface CustomFileReplaceButtonProps {
+  onReplaceBlock: (blockId: string, pos?: { top: number; left: number }) => void;
+}
+
+const CustomFileReplaceButton: React.FC<CustomFileReplaceButtonProps> = ({ onReplaceBlock }) => {
+  const dict = useDictionary();
+  const Components = useComponentsContext()!;
+  const editor = useBlockNoteEditor();
+  const selectedBlocks = useSelectedBlocks(editor);
+
+  const block = selectedBlocks.length === 1 ? selectedBlocks[0] : undefined;
+
+  if (
+    block === undefined ||
+    !checkBlockIsFileBlock(block as any, editor as any) ||
+    !editor.isEditable
+  ) {
+    return null;
+  }
+
+  const tooltip =
+    (dict.formatting_toolbar.file_replace.tooltip as Record<string, string>)[block.type] ||
+    dict.formatting_toolbar.file_replace.tooltip['file'];
+
+  return (
+    <Components.FormattingToolbar.Button
+      className="bn-button"
+      onClick={(e) => {
+        const targetEl = (e as any)?.currentTarget as HTMLElement | null;
+        const rect = targetEl?.getBoundingClientRect?.();
+        const pos = rect
+          ? {
+              top: Math.max(16, rect.bottom + 8),
+              left: Math.max(16, rect.left),
+            }
+          : undefined;
+        editor.formattingToolbar.closeMenu();
+        onReplaceBlock(block.id, pos);
+      }}
+      mainTooltip={tooltip}
+      label={tooltip}
+      icon={<ImageIcon className="w-3.5 h-3.5" />}
+    />
+  );
+};
+
 export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOnly = false }) => {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
@@ -1159,6 +1211,7 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
   const [isMediaPickerOpen, setIsMediaPickerOpen] = useState(false);
   const [mediaPickerInitialTab, setMediaPickerInitialTab] = useState<'upload' | 'link' | 'unsplash' | 'giphy'>('upload');
   const [mediaPickerPosition, setMediaPickerPosition] = useState<{ top: number; left: number } | null>(null);
+  const replacingMediaBlockIdRef = useRef<string | null>(null);
 
   // Find and replace states
   const [isFindOpen, setIsFindOpen] = useState(false);
@@ -1179,11 +1232,19 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
     return { top: isMobile ? 220 : 180, left: 320 };
   };
 
-  const handleOpenMediaPicker = useCallback((tab: 'upload' | 'link' | 'unsplash' | 'giphy' = 'upload', pos?: { top: number; left: number }) => {
-    setMediaPickerInitialTab(tab);
-    setMediaPickerPosition(pos || getCursorPos());
-    setIsMediaPickerOpen(true);
-  }, []);
+  const handleOpenMediaPicker = useCallback(
+    (
+      tab: 'upload' | 'link' | 'unsplash' | 'giphy' = 'upload',
+      pos?: { top: number; left: number },
+      replaceBlockId?: string | null
+    ) => {
+      replacingMediaBlockIdRef.current = replaceBlockId ?? null;
+      setMediaPickerInitialTab(tab);
+      setMediaPickerPosition(pos || getCursorPos());
+      setIsMediaPickerOpen(true);
+    },
+    []
+  );
 
   const checkMentionTrigger = useCallback(() => {
     const sel = window.getSelection();
@@ -1285,6 +1346,24 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
   }, [initialContent, collab]);
 
   const editor = useCreateBlockNote(editorOptions, [page.id, collab?.doc, collab?.provider]);
+
+  // Redirect BlockNote's built-in file panel (e.g. clicking an empty "Add image" block) to MediaPickerModal
+  useEffect(() => {
+    if (!editor || readOnly || !editor.filePanel) return;
+    return editor.filePanel.onUpdate((state) => {
+      if (state.show && state.block?.id) {
+        const rect = state.referencePos;
+        const pos = rect
+          ? {
+              top: Math.max(16, rect.bottom + 8),
+              left: Math.max(16, rect.left),
+            }
+          : undefined;
+        editor.filePanel?.closeMenu();
+        handleOpenMediaPicker('upload', pos, state.block.id);
+      }
+    });
+  }, [editor, readOnly, handleOpenMediaPicker]);
 
   const getSlashMenuItems = useCallback(
     async (query: string) => {
@@ -2308,11 +2387,45 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
     (payload: MediaInsertPayload) => {
       if (!editor) return;
       try {
+        const nextType =
+          payload.type === 'video'
+            ? 'video'
+            : payload.type === 'audio'
+              ? 'audio'
+              : payload.type === 'file'
+                ? 'file'
+                : 'image';
+
+        const replacingBlockId = replacingMediaBlockIdRef.current;
+        replacingMediaBlockIdRef.current = null;
+
+        if (replacingBlockId) {
+          const targetBlock = editor.getBlock(replacingBlockId);
+          if (targetBlock) {
+            const updatedProps: Record<string, any> = {
+              url: payload.url,
+            };
+            if (payload.caption !== undefined) {
+              updatedProps.caption = payload.caption;
+            }
+            if (payload.name !== undefined) {
+              updatedProps.name = payload.name;
+            }
+            editor.updateBlock(targetBlock, {
+              type: nextType as any,
+              props: updatedProps,
+            });
+            hasUserEditedRef.current = true;
+            handleContentChange();
+            return;
+          }
+        }
+
         const selection = editor.getTextCursorPosition();
         const currentBlock = selection?.block || editor.document[editor.document.length - 1];
 
         const newBlock: any = {
-          type: payload.type === 'video' ? 'video' : payload.type === 'audio' ? 'audio' : payload.type === 'file' ? 'file' : 'image',
+          type: nextType,
           props: {
             url: payload.url,
             ...(payload.caption ? { caption: payload.caption } : {}),
@@ -3350,6 +3463,24 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
     };
   }, [editor, readOnly, clearMarqueeSelection, handleContentChange]);
 
+  const CustomFormattingToolbar = useCallback(() => {
+    const defaultItems = getFormattingToolbarItems();
+    return (
+      <FormattingToolbar>
+        {defaultItems.map((item) =>
+          item.key === 'replaceFileButton' ? (
+            <CustomFileReplaceButton
+              key="replaceFileButton"
+              onReplaceBlock={(blockId, pos) => handleOpenMediaPicker('upload', pos, blockId)}
+            />
+          ) : (
+            item
+          )
+        )}
+      </FormattingToolbar>
+    );
+  }, [handleOpenMediaPicker]);
+
   const CustomDragHandleMenu = useCallback(
     (menuProps: any) => (
       <DragHandleMenu {...menuProps}>
@@ -3444,11 +3575,13 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
         slashMenu={false}
         formattingToolbar={false}
         linkToolbar={false}
+        filePanel={false}
         onChange={readOnly ? undefined : handleContentChange}
       >
         {!readOnly && (
           <>
             <FormattingToolbarController
+              formattingToolbar={CustomFormattingToolbar}
               floatingOptions={{
                 placement: isMobile ? 'bottom-start' : 'top-start',
               }}
@@ -3573,7 +3706,10 @@ export const BlockEditorInner: React.FC<BlockEditorInnerProps> = ({ page, readOn
 
       <MediaPickerModal
         isOpen={isMediaPickerOpen}
-        onClose={() => setIsMediaPickerOpen(false)}
+        onClose={() => {
+          replacingMediaBlockIdRef.current = null;
+          setIsMediaPickerOpen(false);
+        }}
         onSelectMedia={handleInsertMedia}
         initialTab={mediaPickerInitialTab}
         position={mediaPickerPosition}
